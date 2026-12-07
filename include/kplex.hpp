@@ -22,8 +22,9 @@ struct Stats {
 };
 
 struct Result {
-    VertexList best;  // 输入图编号，从 0 开始。
+    VertexList best;  // Zero-based vertex IDs in the input graph.
     Stats stats;
+    bool meets_threshold = false;  // The witness reaches the exact search threshold of 2k - 1.
 };
 
 Result solve(const Graph& graph, int k);

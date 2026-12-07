@@ -1,6 +1,6 @@
 #pragma once
 
-#include "local_graph.hpp"
+#include "search_graph.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,7 +13,7 @@ namespace {
 
 class TargetDomainWorkspace {
 public:
-    bool reduce(const LocalGraph& graph, const VertexList& selected, VertexList& candidates,
+    bool reduce(const SearchGraph& graph, const VertexList& selected, VertexList& candidates,
                 int k, std::size_t target)
     {
         if (target < selected.size() || target - selected.size() > candidates.size()) return false;
@@ -25,12 +25,12 @@ public:
         for (int u : selected) vertices_[u] = {generation_ | selected_side, initial_slack + 1, 0, 0};
         for (int u : selected) {
             int neighbors_in_candidates = 0;
-            for (int v : graph.neighbors(u)) {
+            graph.eachNeighbor(u, [&](int v) {
                 auto& state = vertices_[v];
-                if (!active(state)) continue;
+                if (!active(state)) return;
                 ++state.slack;
                 neighbors_in_candidates += side(state) == q_side;
-            }
+            });
             vertices_[u].degree_q = neighbors_in_candidates;
         }
         for (int u : selected) if (vertices_[u].slack < 0) return false;
@@ -59,12 +59,8 @@ public:
         const int high = std::min(need, cap_p);
         if (low > high) return false;
 
+        partitionCandidates(graph, candidates, pivot);
         if (pivot >= 0) {
-            for (int u : candidates) vertices_[u].tag = generation_ | p_side;
-            for (int v : graph.neighbors(pivot)) {
-                auto& state = vertices_[v];
-                if (state.tag == (generation_ | p_side)) state.tag = generation_ | q_side;
-            }
             for (int u : selected) initializeDegrees(graph, u);
         }
         const auto width = static_cast<std::size_t>(high - low) + 1;
@@ -129,12 +125,12 @@ public:
 
             for (int u : removed_) {
                 const bool from_p = side(vertices_[u]) == p_side;
-                for (int v : graph.neighbors(u)) {
+                graph.eachNeighbor(u, [&](int v) {
                     auto& state = vertices_[v];
-                    if (!active(state)) continue;
+                    if (!active(state)) return;
                     if (from_p) --state.degree_p;
                     else --state.degree_q;
-                }
+                });
             }
         }
     }
@@ -157,6 +153,7 @@ private:
     std::vector<int> events_p_, events_q_, prefix_;
     std::vector<std::pair<int, int>> intervals_;
     VertexList removed_;
+    std::vector<SearchGraph::Word> p_mask_, q_mask_;
 
     void startNode(std::size_t vertex_count)
     {
@@ -171,7 +168,34 @@ private:
     bool active(const VertexState& state) const { return (state.tag & ~side_mask) == generation_; }
     static std::uint32_t side(const VertexState& state) { return state.tag & side_mask; }
 
-    void screenCandidates(const LocalGraph& graph, const VertexList& selected, VertexList& candidates)
+    void partitionCandidates(const SearchGraph& graph, const VertexList& candidates, int pivot)
+    {
+        if (const auto words = graph.word_count(); words != 0) {
+            // These masks initialize the degrees. Later rounds update the degrees directly.
+            q_mask_.assign(words, 0);
+            for (int u : candidates) q_mask_[SearchGraph::wordIndex(u)] |= SearchGraph::vertexBit(u);
+            if (pivot < 0) {
+                p_mask_.clear();
+                return;
+            }
+            p_mask_.resize(words);
+            graph.splitNeighbors(pivot, q_mask_, p_mask_);
+            for (int u : candidates) {
+                if (p_mask_[SearchGraph::wordIndex(u)] & SearchGraph::vertexBit(u))
+                    vertices_[u].tag = generation_ | p_side;
+            }
+            return;
+        }
+
+        if (pivot < 0) return;
+        for (int u : candidates) vertices_[u].tag = generation_ | p_side;
+        graph.eachNeighbor(pivot, [&](int v) {
+            auto& state = vertices_[v];
+            if (state.tag == (generation_ | p_side)) state.tag = generation_ | q_side;
+        });
+    }
+
+    void screenCandidates(const SearchGraph& graph, const VertexList& selected, VertexList& candidates)
     {
         const auto candidate_tag = generation_ | q_side;
         const auto selected_tag = generation_ | selected_side;
@@ -179,11 +203,11 @@ private:
         for (int u : selected) {
             if (vertices_[u].slack != 0) continue;
             ++saturated;
-            for (int v : graph.neighbors(u)) {
+            graph.eachNeighbor(u, [&](int v) {
                 auto& state = vertices_[v];
                 // Use the as-yet unused P-side degree until each surviving row is initialized.
                 if (state.tag == candidate_tag) ++state.degree_p;
-            }
+            });
         }
 
         removed_.clear();
@@ -204,22 +228,32 @@ private:
         std::size_t rebuild_work = 0;
         for (int u : selected) rebuild_work += graph.degree(u);
         if (remove_work <= rebuild_work) {
-            for (int u : removed_)
-                for (int v : graph.neighbors(u))
+            for (int u : removed_) {
+                graph.eachNeighbor(u, [&](int v) {
                     if (vertices_[v].tag == selected_tag) --vertices_[v].degree_q;
+                });
+            }
         } else {
-            for (int u : selected) initializeDegrees(graph, u);
+            for (int u : selected) vertices_[u].degree_q = countTaggedNeighbors(graph, u).second;
         }
     }
 
-    void initializeDegrees(const LocalGraph& graph, int u)
+    std::pair<int, int> countTaggedNeighbors(const SearchGraph& graph, int u) const
     {
         int degree_p = 0, degree_q = 0;
-        for (int v : graph.neighbors(u)) {
+        graph.eachNeighbor(u, [&](int v) {
             const auto& state = vertices_[v];
             degree_p += state.tag == (generation_ | p_side);
             degree_q += state.tag == (generation_ | q_side);
-        }
+        });
+        return {degree_p, degree_q};
+    }
+
+    void initializeDegrees(const SearchGraph& graph, int u)
+    {
+        const auto [degree_p, degree_q] = graph.word_count() != 0
+            ? graph.countNeighbors(u, p_mask_, q_mask_)
+            : countTaggedNeighbors(graph, u);
         vertices_[u].degree_p = degree_p;
         vertices_[u].degree_q = degree_q;
     }

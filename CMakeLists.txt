@@ -9,7 +9,6 @@ add_executable(newkplex
     src/main.cpp
     src/graph.cpp
     src/kplex.cpp
-    src/residual_graph.cpp
 )
 target_include_directories(newkplex PRIVATE include third_party/popl)
 target_compile_features(newkplex PRIVATE cxx_std_17)

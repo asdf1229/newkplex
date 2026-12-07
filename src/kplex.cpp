@@ -1,9 +1,9 @@
 #include "kplex.hpp"
-#include "list_linear_heap.hpp"
-#include "local_graph.hpp"
-#include "residual_graph.hpp"
-#include "target_domain.hpp"
-#include "timer.hpp"
+#include "detail/list_linear_heap.hpp"
+#include "detail/residual_graph.hpp"
+#include "detail/search_graph.hpp"
+#include "detail/target_domain.hpp"
+#include "detail/timer.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -20,7 +20,8 @@ struct Degeneracy {
     int upper = 0;
 };
 
-Degeneracy decompose(const Graph& g, int k)
+template<class GraphType>
+Degeneracy decompose(const GraphType& g, int k)
 {
     const auto vertex_count = g.vertex_count();
     const int n = static_cast<int>(vertex_count);
@@ -53,8 +54,68 @@ Degeneracy decompose(const Graph& g, int k)
     return out;
 }
 
-template<class GraphType>
-VertexList greedy(const GraphType& g, int seed, VertexList candidates, int k, std::size_t target)
+// Reuse the vertex marks and flat adjacency buffers across all ego subgraphs.
+class EgoGraph {
+public:
+    explicit EgoGraph(std::size_t size) : local_id_(size, -1) {}
+
+    void build(const VertexList& forward, const std::vector<std::size_t>& forward_offsets,
+               std::size_t first, std::size_t last)
+    {
+        const auto size = last - first;
+        offsets_.assign(size + 1, 0);
+        edges_.clear();
+        for (std::size_t i = 0; i < size; ++i) {
+            local_id_[forward[first + i]] = static_cast<int>(i);
+        }
+
+        for (std::size_t i = 0; i < size; ++i) {
+            const int u = forward[first + i];
+            for (auto j = forward_offsets[u]; j < forward_offsets[u + 1]; ++j) {
+                const int v = local_id_[forward[j]];
+                if (v < 0) continue;
+                edges_.emplace_back(static_cast<int>(i), v);
+                ++offsets_[i + 1];
+                ++offsets_[v + 1];
+            }
+        }
+
+        std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
+        cursor_ = offsets_;
+        adjacency_.resize(offsets_.back());
+        for (const auto& [u, v] : edges_) {
+            adjacency_[cursor_[u]++] = v;
+            adjacency_[cursor_[v]++] = u;
+        }
+
+        for (std::size_t i = 0; i < size; ++i) {
+            // Preserve the old induced graph's neighbor order for peeling ties.
+            std::sort(adjacency_.begin() + offsets_[i], adjacency_.begin() + offsets_[i + 1]);
+            local_id_[forward[first + i]] = -1;
+        }
+    }
+
+    std::size_t vertex_count() const { return offsets_.size() - 1; }
+    std::size_t degree(int u) const { return offsets_[u + 1] - offsets_[u]; }
+
+    struct Row {
+        VertexList::const_iterator first, last;
+        VertexList::const_iterator begin() const { return first; }
+        VertexList::const_iterator end() const { return last; }
+    };
+
+    Row neighbors(int u) const
+    {
+        return {adjacency_.cbegin() + offsets_[u], adjacency_.cbegin() + offsets_[u + 1]};
+    }
+
+private:
+    VertexList local_id_, adjacency_;
+    std::vector<std::size_t> offsets_, cursor_;
+    std::vector<std::pair<int, int>> edges_;
+};
+
+VertexList greedy(const Graph& g, int seed, VertexList candidates, int k, std::size_t target)
 {
     std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
         const auto a_degree = g.degree(a);
@@ -115,38 +176,35 @@ VertexList mapToOriginalIds(const VertexList& original, VertexList local)
     return local;
 }
 
-bool localCTCPStable(const Graph& graph, int k, std::size_t target)
-{
-    if (static_cast<long long>(target) > 2LL * k) return false;
-    const int n = static_cast<int>(graph.vertex_count());
-    const int degree_floor = static_cast<int>(target) - k;
-    for (int u = 0; u < n; ++u) {
-        if (static_cast<int>(graph.degree(u)) < degree_floor) return false;
-    }
-    return true;
-}
-
 class KPlexSolver {
 public:
     KPlexSolver(const Graph& graph, int k);
     Result run();
 
 private:
+    std::size_t searchLowerBound() const;
     std::optional<ResidualGraph> preprocess(VertexList& order);
     void searchEgoNeighborhoods(const ResidualGraph& live, const VertexList& order);
-    void applyCTCP(ResidualGraph& residual);
     void searchAnchor(const ResidualGraph& live, int root, ResidualGraph::RootHopWorkspace& workspace);
-    VertexList searchRooted(const LocalGraph& graph, std::size_t target);
-    bool branch(const LocalGraph& graph, VertexList& candidates, VertexList& selected, std::size_t target);
+    VertexList searchRooted(const SearchGraph& graph, std::size_t target);
+    bool branch(const SearchGraph& graph, VertexList& candidates, VertexList& selected, std::size_t target);
 
     const Graph& graph_;
     int k_;
+    const std::size_t search_floor_;
+    SearchGraph::Workspace search_workspace_;
     TargetDomainWorkspace target_domain_;
     Result result_;
     std::vector<int> index_, rank_;
 };
 
-KPlexSolver::KPlexSolver(const Graph& graph, int k) : graph_(graph), k_(k) {}
+KPlexSolver::KPlexSolver(const Graph& graph, int k)
+    : graph_(graph), k_(k), search_floor_(static_cast<std::size_t>(2LL * k - 2)) {}
+
+std::size_t KPlexSolver::searchLowerBound() const
+{
+    return std::max(search_floor_, result_.best.size());
+}
 
 Result KPlexSolver::run()
 {
@@ -161,14 +219,17 @@ Result KPlexSolver::run()
         stats.preprocess_time = preprocess_timer.elapsed();
 
         if (residual) {
-            applyCTCP(*residual);
-            if (static_cast<std::size_t>(residual->count()) > result_.best.size()) {
+            const auto lb = searchLowerBound();
+            const Timer ctcp_timer;
+            residual->stabilize(static_cast<int>(lb), k_, true);
+            stats.ctcp_time = ctcp_timer.elapsed();
+            if (static_cast<std::size_t>(residual->count()) > lb) {
                 ResidualGraph::RootHopWorkspace root_hops(graph_.vertex_count());
                 std::size_t suffix_size = 0;
                 // i.e. framework
                 for (auto it = order.rbegin(); it != order.rend(); ++it) {
                     if (!residual->active(*it)) continue;
-                    if (++suffix_size <= result_.best.size()) continue;
+                    if (++suffix_size <= searchLowerBound()) continue;
 
                     searchAnchor(*residual, *it, root_hops);
                     if (result_.best.size() == static_cast<std::size_t>(stats.global_ub)) break;
@@ -177,6 +238,7 @@ Result KPlexSolver::run()
         }
     }
     result_.stats.solve_time = solve_timer.elapsed();
+    result_.meets_threshold = result_.best.size() > search_floor_;
     return std::move(result_);
 }
 
@@ -209,39 +271,58 @@ std::optional<ResidualGraph> KPlexSolver::preprocess(VertexList& order)
     for (int i = 0; i < n; ++i) rank_[order[i]] = i;
 
     ResidualGraph live(graph_);
+    // Use the feasible incumbent while collecting heuristic witnesses below the search threshold.
     live.stabilize(stats.degen_lb, k_, false);
     searchEgoNeighborhoods(live, order);
     stats.ego_lb = static_cast<int>(best.size());
-    if (stats.ego_lb == stats.global_ub) return std::nullopt;
+
+    const auto lb = searchLowerBound();
+    if (lb >= static_cast<std::size_t>(stats.global_ub)) return std::nullopt;
+    live.stabilize(static_cast<int>(lb), k_, false);
+    if (static_cast<std::size_t>(live.count()) <= lb) return std::nullopt;
     return live;
 }
 
 void KPlexSolver::searchEgoNeighborhoods(const ResidualGraph& live, const VertexList& order)
 {
+    // Compact the active vertices in original ID order so each forward row has
+    // the same ordering as the old rank-filtered neighbor list.
+    const auto vertices = live.survivors();
+    std::size_t arc_count = 0;
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        const int u = vertices[i];
+        index_[u] = static_cast<int>(i);
+        arc_count += live.degree(u);
+    }
+
+    std::vector<std::size_t> offsets(vertices.size() + 1);
+    VertexList forward;
+    forward.reserve(arc_count / 2);
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        const int u = vertices[i];
+        live.eachNeighbor(u, [&](int v) {
+            if (rank_[v] > rank_[u]) forward.push_back(index_[v]);
+        });
+        offsets[i + 1] = forward.size();
+    }
+
+    EgoGraph ego(vertices.size());
     auto& best = result_.best;
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         const int u = *it;
-        if (!live.active(u)) continue;
+        const int row = index_[u];
+        if (row < 0) continue;
+        const auto first = offsets[row], last = offsets[row + 1];
+        if (last - first + 1 <= best.size()) continue;
 
-        VertexList neighbors;
-        live.eachNeighbor(u, [&](int v) {
-            if (rank_[v] > rank_[u]) neighbors.push_back(v);
-        });
-        if (neighbors.size() + 1 <= best.size()) continue;
-
-        const auto suffix = decompose(live.induced(neighbors, index_), k_).suffix;
+        ego.build(forward, offsets, first, last);
+        const auto suffix = decompose(ego, k_).suffix;
         if (suffix.size() + 1 <= best.size()) continue;
         VertexList candidate{u};
-        for (int x : suffix) candidate.push_back(neighbors[x]);
+        for (int x : suffix) candidate.push_back(vertices[forward[first + x]]);
         best = std::move(candidate);
     }
-}
-
-void KPlexSolver::applyCTCP(ResidualGraph& residual)
-{
-    const Timer timer;
-    residual.stabilize(static_cast<int>(result_.best.size()), k_, true);
-    result_.stats.ctcp_time += timer.elapsed();
+    for (int u : vertices) index_[u] = -1;
 }
 
 void KPlexSolver::searchAnchor(const ResidualGraph& live, int root, ResidualGraph::RootHopWorkspace& workspace)
@@ -249,63 +330,29 @@ void KPlexSolver::searchAnchor(const ResidualGraph& live, int root, ResidualGrap
     auto& best = result_.best;
     auto& stats = result_.stats;
     ++stats.anchors;
+    ++stats.two_hop;
 
-    const auto target = best.size() + 1;
-    const bool two_hop = static_cast<long long>(target) >= 2LL * k_ - 1;
-    auto& anchor_count = two_hop ? stats.two_hop : stats.full_residual;
-    auto& construction_time = two_hop ? stats.two_hop_time : stats.full_residual_time;
-    ++anchor_count;
+    const auto target = searchLowerBound() + 1;
+    auto& construction_time = stats.two_hop_time;
 
-    // build 2-hop neighborhood
     const Timer extraction_timer;
-    const auto min_degree = target - static_cast<std::size_t>(k_);
-    VertexList original = live.rootedVertices(root, two_hop, rank_, min_degree, workspace);
+    const auto original = live.rootedVertices(root, rank_, target, k_, workspace);
     if (original.size() < target) {
         construction_time += extraction_timer.elapsed();
         return;
     }
 
-    Graph sub = live.induced(original, index_);
-    if (localCTCPStable(sub, k_, target)) {
-        construction_time += extraction_timer.elapsed();
-    } else {
-        ResidualGraph local(sub);
-        construction_time += extraction_timer.elapsed();
-        applyCTCP(local);
-        if (!local.active(0) || static_cast<std::size_t>(local.count()) < target) return;
+    Graph local_graph = live.induced(original, index_);
+    construction_time += extraction_timer.elapsed();
 
-        const Timer remap_timer;
-        if (!local.unchanged()) {
-            sub = Graph(Graph::AdjacencyLists{});
-            VertexList remain = local.survivors();
-            std::vector<int> local_index(original.size(), -1);
-            sub = local.induced(remain, local_index);
-            original = mapToOriginalIds(original, std::move(remain));
-        }
-        construction_time += remap_timer.elapsed();
-    }
-
-    const Timer matrix_timer;
-    const LocalGraph local_graph(std::move(sub));
-    construction_time += matrix_timer.elapsed();
-
-    VertexList all(local_graph.vertex_count());
-    std::iota(all.begin(), all.end(), 0);
-    auto candidate = greedy(local_graph, 0, std::move(all), k_, target);
-    if (candidate.size() == target) {
-        best = mapToOriginalIds(original, std::move(candidate));
-        return;
-    }
-
-    // search
     ++stats.bnb_calls;
     const Timer bnb_timer;
-    candidate = searchRooted(local_graph, target);
+    auto candidate = searchRooted(SearchGraph(std::move(local_graph), search_workspace_), target);
     stats.bnb_time += bnb_timer.elapsed();
     if (!candidate.empty()) best = mapToOriginalIds(original, std::move(candidate));
 }
 
-VertexList KPlexSolver::searchRooted(const LocalGraph& graph, std::size_t target)
+VertexList KPlexSolver::searchRooted(const SearchGraph& graph, std::size_t target)
 {
     VertexList selected{0};
     VertexList candidates(graph.vertex_count() - 1);
@@ -314,7 +361,7 @@ VertexList KPlexSolver::searchRooted(const LocalGraph& graph, std::size_t target
     return selected;
 }
 
-bool KPlexSolver::branch(const LocalGraph& graph, VertexList& candidates, VertexList& selected, std::size_t target)
+bool KPlexSolver::branch(const SearchGraph& graph, VertexList& candidates, VertexList& selected, std::size_t target)
 {
     auto& stats = result_.stats.bnb;
     ++stats.nodes;

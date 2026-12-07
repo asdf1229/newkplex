@@ -1,6 +1,6 @@
 #include "kplex.hpp"
 #include "binary_graph.hpp"
-#include "timer.hpp"
+#include "detail/timer.hpp"
 #include "popl.hpp"
 
 #include <charconv>
@@ -122,6 +122,7 @@ int main(int argc, char** argv)
         std::cout << "size " << result.best.size() << "\nvertices";
         for (int v : result.best) std::cout << ' ' << v + 1;
         std::cout << '\n';
+        std::cerr << "result_status=" << (result.meets_threshold ? "optimal" : "heuristic") << '\n';
         printProfile(result.stats, read_time);
         return 0;
     } catch (const std::exception& error) {

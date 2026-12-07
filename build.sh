@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# 按脚本位置定位源码目录。
+# Resolve the source directory relative to this script.
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 
 if [ "$#" -gt 1 ]; then

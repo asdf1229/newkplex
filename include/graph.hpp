@@ -15,7 +15,7 @@ class Graph {
 public:
     using AdjacencyLists = std::vector<std::vector<int>>;
 
-    // 邻接表须按顶点编号升序排列。
+    // Adjacency lists must be sorted by vertex ID.
     explicit Graph(AdjacencyLists adjacency) noexcept : adjacency_(std::move(adjacency)) {}
 
     [[nodiscard]] std::size_t vertex_count() const noexcept { return adjacency_.size(); }
@@ -35,7 +35,7 @@ private:
     AdjacencyLists adjacency_;
 };
 
-// DIMACS 顶点转为从 0 开始编号。
+// DIMACS vertex IDs are converted to zero-based IDs.
 Graph read_dimacs(std::istream& input);
 Graph read_binary(const std::string& path);
 bool verify_kplex(const Graph& graph, int k, const VertexList& vertices);
