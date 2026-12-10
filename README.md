@@ -2,6 +2,8 @@
 
 `newkplex` finds a maximum k-plex on undirected simple graphs when the optimum has size at least `2k - 1`. If no solution reaches the threshold, it returns the largest feasible witness found during preprocessing.
 
+The solver stores the input graph in CSR and each anchor's local graph in a packed bit matrix. The rooted search tests whether a solution of size `LB + 1` exists. It filters candidates and chooses branch vertices using the remaining feasible quotas.
+
 ## Build and run
 
 Requires a C++17 compiler and CMake 3.16 or newer.

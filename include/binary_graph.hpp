@@ -7,6 +7,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace binary_graph {
@@ -38,43 +39,79 @@ public:
         if (arcs_ % 2 != 0 || bytes < 0 || static_cast<std::uint64_t>(bytes) != expected)
             throw std::runtime_error("invalid binary graph length or adjacency count");
 
-        degrees_.resize(vertices_);
-        read_words(degrees_.data(), degrees_.size());
+        offsets_.resize(static_cast<std::size_t>(vertices_) + 1);
+        read_words(offsets_.data() + 1, vertices_);
         std::uint64_t sum = 0;
-        for (auto degree : degrees_) {
+        for (std::uint32_t u = 0; u < vertices_; ++u) {
+            const auto degree = offsets_[u + 1];
             if (degree >= vertices_) throw std::runtime_error("invalid binary graph degree");
             sum += degree;
+            offsets_[u + 1] = static_cast<std::uint32_t>(sum);
         }
         if (sum != arcs_) throw std::runtime_error("binary graph degree sum mismatch");
     }
 
     std::uint32_t vertex_count() const { return vertices_; }
     std::uint32_t arc_count() const { return arcs_; }
-    std::uint32_t degree(std::uint32_t vertex) const { return degrees_[vertex]; }
+    std::uint32_t degree(std::uint32_t u) const { return offsets_[u + 1] - offsets_[u]; }
 
-    // Read rows in vertex order into the caller's native adjacency storage.
-    template <class Word>
+    std::vector<std::uint32_t> take_offsets() && { return std::move(offsets_); }
+
+    template<class Word>
+    void read_adjacency(Word* neighbors)
+    {
+        if (next_row_ != 0) throw std::logic_error("binary graph adjacency must be read from the start");
+        read_words(neighbors, arcs_);
+        for (std::uint32_t u = 0; u < vertices_; ++u) {
+            if (const auto count = degree(u)) normalize(u, neighbors + offsets_[u], count);
+        }
+        next_row_ = vertices_;
+    }
+
+    void skip_to(std::uint32_t vertex)
+    {
+        if (vertex < next_row_ || vertex >= vertices_)
+            throw std::logic_error("invalid binary graph row seek");
+        const auto skipped = offsets_[vertex] - offsets_[next_row_];
+        if (skipped != 0 && !input_.seekg(static_cast<std::streamoff>(4ULL * skipped), std::ios::cur))
+            throw std::runtime_error("cannot seek to binary graph row");
+        next_row_ = vertex;
+    }
+
+    template<class Word>
     void read_row(std::uint32_t vertex, Word* neighbors)
     {
         if (vertex != next_row_ || vertex >= vertices_)
             throw std::logic_error("binary graph rows must be read in order");
         ++next_row_;
-        const auto count = degrees_[vertex];
-        if (count == 0) return;
-
-        read_words(neighbors, count);
-        auto* end = neighbors + count;
-        if (!std::is_sorted(neighbors, end)) std::sort(neighbors, end);
-        if (std::adjacent_find(neighbors, end) != end)
-            throw std::runtime_error("duplicate binary graph edge");
-        for (const auto* it = neighbors; it != end; ++it) {
-            const auto neighbor = static_cast<std::uint32_t>(*it);
-            if (neighbor >= vertices_ || neighbor == vertex)
-                throw std::runtime_error("invalid binary graph endpoint");
+        if (const auto count = degree(vertex)) {
+            read_words(neighbors, count);
+            normalize(vertex, neighbors, count);
         }
     }
 
 private:
+    template<class Word>
+    void normalize(std::uint32_t vertex, Word* neighbors, std::uint32_t count) const
+    {
+        bool sorted = true;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto neighbor = static_cast<std::uint32_t>(neighbors[i]);
+            if (neighbor >= vertices_ || neighbor == vertex)
+                throw std::runtime_error("invalid binary graph endpoint");
+            if (i == 0) continue;
+            if (neighbors[i - 1] == neighbors[i])
+                throw std::runtime_error("duplicate binary graph edge");
+            sorted &= neighbors[i - 1] < neighbors[i];
+        }
+        if (!sorted) {
+            auto* end = neighbors + count;
+            std::sort(neighbors, end);
+            if (std::adjacent_find(neighbors, end) != end)
+                throw std::runtime_error("duplicate binary graph edge");
+        }
+    }
+
     template <class Word>
     void read_words(Word* words, std::size_t count)
     {
@@ -94,7 +131,7 @@ private:
     }
 
     std::ifstream input_;
-    std::vector<std::uint32_t> degrees_;
+    std::vector<std::uint32_t> offsets_;
     std::uint32_t vertices_ = 0;
     std::uint32_t arcs_ = 0;
     std::uint32_t next_row_ = 0;

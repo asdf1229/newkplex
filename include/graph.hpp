@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iosfwd>
 #include <string>
 #include <utility>
@@ -9,35 +10,55 @@
 
 namespace unified {
 
-using VertexList = std::vector<int>;
+using ui = std::uint32_t;  // Vertex ID.
+using ept = std::uint32_t; // Adjacency entry position.
 
 class Graph {
+    friend class CoreTrussGraph;
+
 public:
-    using AdjacencyLists = std::vector<std::vector<int>>;
+    struct Neighbors {
+        const ui* first;
+        const ui* last;
 
-    // Adjacency lists must be sorted by vertex ID.
-    explicit Graph(AdjacencyLists adjacency) noexcept : adjacency_(std::move(adjacency)) {}
+        const ui* begin() const noexcept { return first; }
+        const ui* end() const noexcept { return last; }
+        bool empty() const noexcept { return first == last; }
+        std::size_t size() const noexcept { return empty() ? 0 : last - first; }
+    };
 
-    [[nodiscard]] std::size_t vertex_count() const noexcept { return adjacency_.size(); }
+    Graph() = default;
+    Graph(std::vector<ept> offsets, std::vector<ui> adjacency) noexcept
+        : offsets_(std::move(offsets)), adjacency_(std::move(adjacency)) {}
+    explicit Graph(const std::vector<std::vector<ui>>& rows);
 
-    [[nodiscard]] const std::vector<int>& neighbors(int vertex) const noexcept {
-        return adjacency_[static_cast<std::size_t>(vertex)];
+    std::size_t vertex_count() const noexcept { return offsets_.empty() ? 0 : offsets_.size() - 1; }
+    std::size_t degree(ui u) const noexcept { return offsets_[u + 1] - offsets_[u]; }
+
+    Neighbors neighbors(ui u) const noexcept
+    {
+        const ui* data = adjacency_.data();
+        return {data + offsets_[u], data + offsets_[u + 1]};
     }
 
-    [[nodiscard]] std::size_t degree(int vertex) const noexcept { return neighbors(vertex).size(); }
-
-    [[nodiscard]] bool has_edge(int u, int v) const noexcept {
-        const auto& adjacent = neighbors(u);
-        return std::binary_search(adjacent.begin(), adjacent.end(), v);
+    bool has_edge(ui u, ui v) const noexcept
+    {
+        const auto row = neighbors(u);
+        return !row.empty() && std::binary_search(row.begin(), row.end(), v);
     }
+
+    // Kept vertices are renumbered in input order. Removed vertices map to -1.
+    void compact(const std::vector<int>& new_id);
 
 private:
-    AdjacencyLists adjacency_;
+    std::vector<ept> offsets_; // Start of each CSR row, followed by the total entry count.
+    std::vector<ui> adjacency_; // Neighbor IDs, sorted within each vertex's row.
 };
 
 // DIMACS vertex IDs are converted to zero-based IDs.
 Graph read_dimacs(std::istream& input);
 Graph read_binary(const std::string& path);
-bool verify_kplex(const Graph& graph, int k, const VertexList& vertices);
+bool verify_kplex(const Graph& graph, int k, const std::vector<ui>& vertices);
+bool verify_binary_kplex(const std::string& path, int k, const std::vector<ui>& vertices);
 
 } // namespace unified

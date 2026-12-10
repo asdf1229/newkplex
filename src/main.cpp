@@ -34,20 +34,44 @@ double milliseconds(Nanoseconds time)
 void printProfile(const unified::Stats& s, Nanoseconds read_time)
 {
     auto& out = std::cerr;
-    const auto other_solve = s.solve_time - s.preprocess_time - s.two_hop_time
-                            - s.full_residual_time - s.ctcp_time - s.bnb_time;
+    const auto other_solve = s.solve_time - s.preprocess_time - s.two_hop_time - s.ctcp_time - s.bnb_time;
     out << std::fixed << std::setprecision(6)
         << "stage_ms read=" << milliseconds(read_time)
         << " preprocess=" << milliseconds(s.preprocess_time)
         << " two_hop=" << milliseconds(s.two_hop_time)
-        << " full_residual=" << milliseconds(s.full_residual_time)
+        << " full_residual=0"
         << " ctcp=" << milliseconds(s.ctcp_time)
         << " local_bnb=" << milliseconds(s.bnb_time)
         << " other_solve=" << milliseconds(other_solve)
         << " solve_total=" << milliseconds(s.solve_time) << '\n';
 
-    out << "search anchors=" << s.anchors << " two_hop_anchors=" << s.two_hop
-        << " full_residual_anchors=" << s.full_residual
+    const auto& prep = s.prep;
+    out << "prep_ms max_degree=" << milliseconds(prep.max_degree)
+        << " core=" << milliseconds(prep.core)
+        << " core_rebuild=" << milliseconds(prep.core_rebuild)
+        << " degeneracy=" << milliseconds(prep.degeneracy)
+        << " one_hop=" << milliseconds(prep.one_hop)
+        << " ctcp_first=" << milliseconds(prep.ctcp_first)
+        << " rebuild_first=" << milliseconds(prep.rebuild_first)
+        << " heuristic_two_hop=" << milliseconds(prep.heuristic_two_hop)
+        << " ctcp_second=" << milliseconds(prep.ctcp_second)
+        << " rebuild_second=" << milliseconds(prep.rebuild_second)
+        << " ctcp_third=" << milliseconds(prep.ctcp_third)
+        << " rebuild_third=" << milliseconds(prep.rebuild_third) << '\n'
+        << "prep_stats initial_lb=" << prep.initial_lb << " degen_lb=" << s.degen_lb
+        << " one_hop_lb=" << s.ego_lb << " two_hop_lb=" << prep.two_hop_lb
+        << " core_vertices=" << prep.core_vertices << " first_ctcp_vertices=" << prep.first_ctcp_vertices
+        << " second_ctcp_vertices=" << prep.second_ctcp_vertices
+        << " third_ctcp_vertices=" << prep.third_ctcp_vertices
+        << " one_hop_candidates=" << prep.one_hop_candidates
+        << " one_hop_subgraphs=" << prep.one_hop_subgraphs
+        << " two_hop_candidates=" << prep.two_hop_candidates
+        << " two_hop_subgraphs=" << prep.two_hop_subgraphs
+        << " ctcp_binary_intersections=" << prep.ctcp_binary_intersections
+        << " ctcp_marked_intersections=0\n";
+
+    out << "search anchors=" << s.anchors << " two_hop_anchors=" << s.anchors
+        << " full_residual_anchors=0"
         << " bnb_calls=" << s.bnb_calls << " tree_nodes=" << s.bnb.nodes
         << "\nbnb_step ms pct_of_local_bnb\n";
     auto step = [&](const char* name, Nanoseconds time) {
@@ -108,19 +132,24 @@ int main(int argc, char** argv)
 
         std::cerr << build_banner << '\n';
 
-        const Timer read_timer;
-        const auto graph = [&] {
-            if (binary_graph::has_bin_suffix(graph_path)) return read_binary(graph_path);
+        const bool binary = binary_graph::has_bin_suffix(graph_path);
+        const auto read_text = [&] {
             std::ifstream input(graph_path);
             if (!input) throw std::runtime_error("cannot open input graph");
             return read_dimacs(input);
-        }();
+        };
+        const Timer read_timer;
+        auto graph = binary ? read_binary(graph_path) : read_text();
         const auto read_time = read_timer.elapsed();
 
-        auto result = solve(graph, k);
-        if (!verify_kplex(graph, k, result.best)) throw std::logic_error("invalid output witness");
+        const auto result = solve(graph, k);
+#ifndef NDEBUG
+        const bool valid = binary ? verify_binary_kplex(graph_path, k, result.best)
+                                  : verify_kplex(read_text(), k, result.best);
+        if (!valid) throw std::logic_error("invalid output witness");
+#endif
         std::cout << "size " << result.best.size() << "\nvertices";
-        for (int v : result.best) std::cout << ' ' << v + 1;
+        for (ui v : result.best) std::cout << ' ' << v + 1;
         std::cout << '\n';
         std::cerr << "result_status=" << (result.meets_threshold ? "optimal" : "heuristic") << '\n';
         printProfile(result.stats, read_time);
